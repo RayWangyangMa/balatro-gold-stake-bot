@@ -1,0 +1,415 @@
+diff --git a/balatrobot.lua b/balatrobot.lua
+index 90b3a54..2765605 100644
+--- a/balatrobot.lua
++++ b/balatrobot.lua
+@@ -23,6 +23,9 @@ BB_ENDPOINTS = {
+   "src/lua/endpoints/start.lua",
+   -- Blind selection endpoints
+   "src/lua/endpoints/skip.lua",
++  "src/lua/endpoints/reroll_boss.lua",
++  "src/lua/endpoints/endless.lua",
++  "src/lua/endpoints/status.lua",
+   "src/lua/endpoints/select.lua",
+   -- Play/discard endpoints
+   "src/lua/endpoints/play.lua",
+diff --git a/src/lua/endpoints/buy.lua b/src/lua/endpoints/buy.lua
+index 77e4296..d99b7cf 100644
+--- a/src/lua/endpoints/buy.lua
++++ b/src/lua/endpoints/buy.lua
+@@ -131,7 +131,7 @@ return {
+ 
+     -- Ensure there is space in joker area
+     if card.set == "JOKER" then
+-      if gamestate.jokers.count >= gamestate.jokers.limit then
++      if gamestate.jokers.count >= gamestate.jokers.limit and not (type(card.modifier) == "table" and card.modifier.edition == "NEGATIVE") then
+         send_response({
+           message = "Cannot purchase joker card, joker slots are full. Current: "
+             .. gamestate.jokers.count
+diff --git a/src/lua/endpoints/cash_out.lua b/src/lua/endpoints/cash_out.lua
+index 03e7ee6..7b8177b 100644
+--- a/src/lua/endpoints/cash_out.lua
++++ b/src/lua/endpoints/cash_out.lua
+@@ -10,6 +10,20 @@
+ -- CashOut Endpoint
+ -- ==========================================================================
+ 
++-- LOCAL PATCH: mark when the round-eval "bottom" row (which sets current_round.dollars) has run
++if not BB_EVAL_HOOKED and add_round_eval_row then
++  BB_EVAL_HOOKED = true
++  local orig_add_round_eval_row = add_round_eval_row
++  add_round_eval_row = function(config)
++    local ret = orig_add_round_eval_row(config)
++    if config and config.name == "bottom" then
++      local re = G.round_eval
++      G.E_MANAGER:add_event(Event({ func = function() BB_EVAL_DONE = re; return true end }))
++    end
++    return ret
++  end
++end
++
+ ---@type Endpoint
+ return {
+ 
+@@ -25,7 +39,27 @@ return {
+   ---@param send_response fun(response: Response.Endpoint)
+   execute = function(_, send_response)
+     sendDebugMessage("Init cash_out()", "BB.ENDPOINTS")
+-    G.FUNCS.cash_out({ config = {} })
++    -- LOCAL PATCH: G.GAME.current_round.dollars is only written by the round-eval "bottom" row
++    -- event. play() can return early (a stale cash_out_button UIBox from the previous round is
++    -- still in G.I.UIBOX), and pressing cash_out then paid LAST round's total (lost Investment
++    -- Tag $25 etc). Wait until the bottom row of THIS round_eval has run (BB_EVAL_DONE marker).
++    local pressed = false
++    local t0 = love.timer.getTime()
++    G.E_MANAGER:add_event(Event({
++      trigger = "condition",
++      blocking = false,
++      func = function()
++        if pressed then return true end
++        local ready = G.round_eval and BB_EVAL_DONE == G.round_eval
++        if not BB_EVAL_HOOKED or love.timer.getTime() - t0 > 5 then ready = true end
++        if ready then
++          pressed = true
++          G.FUNCS.cash_out({ config = {} })
++          return true
++        end
++        return false
++      end,
++    }))
+ 
+     local num_items = function(area)
+       local count = 0
+@@ -47,6 +81,14 @@ return {
+         local done = false
+         if G.STATE == G.STATES.SHOP and G.STATE_COMPLETE then
+           done = num_items(G.shop_booster) > 0 or num_items(G.shop_jokers) > 0 or num_items(G.shop_vouchers) > 0
++          -- LOCAL PATCH: shop tags (Uncommon/Rare/Foil/Holo/Poly/Negative/Coupon/D6) apply their
++          -- effect in a delayed Tag:yep event and then remove themselves; wait for that, or the
++          -- returned shop still shows the pre-tag price/edition.
++          if done then
++            for _, tag in ipairs(G.GAME.tags or {}) do
++              if tag.triggered then done = false end
++            end
++          end
+           if done then
+             sendDebugMessage("Return cash_out() - reached SHOP state", "BB.ENDPOINTS")
+             send_response(BB_GAMESTATE.get_gamestate())
+diff --git a/src/lua/endpoints/pack.lua b/src/lua/endpoints/pack.lua
+index d60efa8..a417b39 100644
+--- a/src/lua/endpoints/pack.lua
++++ b/src/lua/endpoints/pack.lua
+@@ -139,7 +139,7 @@ return {
+       if card.ability and card.ability.set == "Joker" then
+         local joker_count = G.jokers and G.jokers.config and G.jokers.config.card_count or 0
+         local joker_limit = G.jokers and G.jokers.config and G.jokers.config.card_limit or 0
+-        if joker_count >= joker_limit then
++        if joker_count >= joker_limit and not (card.edition and card.edition.negative) then
+           send_response({
+             message = "Cannot select joker, joker slots are full. Current: "
+               .. joker_count
+@@ -262,7 +262,7 @@ return {
+           else
+             -- Pack closes - wait for return to shop
+             local pack_closed = not G.pack_cards or G.pack_cards.REMOVED
+-            local back_to_shop = G.STATE == G.STATES.SHOP
++            local back_to_shop = (G.STATE == G.STATES.SHOP or G.STATE == G.STATES.BLIND_SELECT)
+ 
+             if pack_closed and back_to_shop then
+               sendDebugMessage("Return pack() after selection", "BB.ENDPOINTS")
+@@ -289,7 +289,7 @@ return {
+         blocking = false,
+         func = function()
+           local pack_closed = not G.pack_cards or G.pack_cards.REMOVED
+-          local back_to_shop = G.STATE == G.STATES.SHOP
++          local back_to_shop = (G.STATE == G.STATES.SHOP or G.STATE == G.STATES.BLIND_SELECT)
+ 
+           if pack_closed and back_to_shop then
+             sendDebugMessage("Return pack() after skip", "BB.ENDPOINTS")
+diff --git a/src/lua/endpoints/reroll.lua b/src/lua/endpoints/reroll.lua
+index 3759789..0d2b8f0 100644
+--- a/src/lua/endpoints/reroll.lua
++++ b/src/lua/endpoints/reroll.lua
+@@ -46,6 +46,10 @@ return {
+       blocking = false,
+       func = function()
+         local done = G.STATE == G.STATES.SHOP
++        -- LOCAL PATCH: wait for triggered shop tags (e.g. Negative on a rerolled joker) to land
++        for _, tag in ipairs(G.GAME.tags or {}) do
++          if tag.triggered then done = false end
++        end
+         if done then
+           sendDebugMessage(string.format("Return reroll() money=$%d", G.GAME.dollars), "BB.ENDPOINTS")
+           send_response(BB_GAMESTATE.get_gamestate())
+diff --git a/src/lua/endpoints/sell.lua b/src/lua/endpoints/sell.lua
+index 5d11222..b50512d 100644
+--- a/src/lua/endpoints/sell.lua
++++ b/src/lua/endpoints/sell.lua
+@@ -32,7 +32,7 @@ return {
+     },
+   },
+ 
+-  requires_state = { G.STATES.SELECTING_HAND, G.STATES.SHOP },
++  requires_state = { G.STATES.SELECTING_HAND, G.STATES.SHOP, G.STATES.SMODS_BOOSTER_OPENED },
+ 
+   ---@param args Request.Endpoint.Sell.Params
+   ---@param send_response fun(response: Response.Endpoint)
+@@ -144,7 +144,7 @@ return {
+         local state_stable = G.STATE_COMPLETE == true
+ 
+         -- 5. Still in valid state
+-        local valid_state = (G.STATE == G.STATES.SHOP or G.STATE == G.STATES.SELECTING_HAND)
++        local valid_state = (G.STATE == G.STATES.SHOP or G.STATE == G.STATES.SELECTING_HAND or G.STATE == G.STATES.SMODS_BOOSTER_OPENED)
+ 
+         -- All conditions must be met
+         if count_decreased and money_increased and card_gone and state_stable and valid_state then
+diff --git a/src/lua/endpoints/skip.lua b/src/lua/endpoints/skip.lua
+index 0e684be..96289b0 100644
+--- a/src/lua/endpoints/skip.lua
++++ b/src/lua/endpoints/skip.lua
+@@ -57,15 +57,28 @@ return {
+     -- Completion is indicated by the blind state changing to "Skipped"
+     G.E_MANAGER:add_event(Event({
+       trigger = "condition",
+-      blocking = true,
++      blocking = false, -- LOCAL PATCH: must not block the tag events we wait for below
+       func = function()
+         local blinds = BB_GAMESTATE.get_blinds_info()
+-        local done = (
+-          G.STATE == G.STATES.BLIND_SELECT
+-          and G.GAME.blind_on_deck ~= nil
+-          and G.blind_select_opts ~= nil
+-          and blinds[current_blind_key].status == "SKIPPED"
+-        )
++        -- LOCAL PATCH: immediate tags (Charm/Meteor/Buffoon/Standard/Ethereal packs, Economy,
++        -- Handy, Garbage, Orbital...) apply in a delayed Tag:yep event; wait until they landed.
++        local tags_pending = false
++        for _, tag in ipairs(G.GAME.tags or {}) do
++          if tag.triggered then tags_pending = true end
++        end
++        local done
++        if G.STATE == G.STATES.SMODS_BOOSTER_OPENED then
++          done = G.STATE_COMPLETE and G.pack_cards and G.pack_cards.cards and #G.pack_cards.cards > 0
++            and not tags_pending
++        else
++          done = (
++            G.STATE == G.STATES.BLIND_SELECT
++            and G.GAME.blind_on_deck ~= nil
++            and G.blind_select_opts ~= nil
++            and blinds[current_blind_key].status == "SKIPPED"
++            and not tags_pending
++          )
++        end
+         if done then
+           sendDebugMessage("Return skip()", "BB.ENDPOINTS")
+           local state_data = BB_GAMESTATE.get_gamestate()
+diff --git a/src/lua/endpoints/start.lua b/src/lua/endpoints/start.lua
+index 5bcefa6..7518f99 100644
+--- a/src/lua/endpoints/start.lua
++++ b/src/lua/endpoints/start.lua
+@@ -113,7 +113,7 @@ return {
+         if deck_data.name == deck_name then
+           sendDebugMessage("Setting deck to: " .. deck_data.name .. " (from enum: " .. args.deck .. ")", "BB.ENDPOINTS")
+           G.GAME.selected_back:change_to(deck_data)
+-          G.GAME.viewed_back:change_to(deck_data)
++          if G.GAME.viewed_back then G.GAME.viewed_back:change_to(deck_data) end
+           deck_found = true
+           break
+         end
+diff --git a/src/lua/endpoints/use.lua b/src/lua/endpoints/use.lua
+index 7801ed3..1b631e0 100644
+--- a/src/lua/endpoints/use.lua
++++ b/src/lua/endpoints/use.lua
+@@ -36,7 +36,8 @@ return {
+     },
+   },
+ 
+-  requires_state = { G.STATES.SELECTING_HAND, G.STATES.SHOP },
++  -- LOCAL PATCH: the real game lets you use held consumables while a booster pack is open
++  requires_state = { G.STATES.SELECTING_HAND, G.STATES.SHOP, G.STATES.SMODS_BOOSTER_OPENED },
+ 
+   ---@param args Request.Endpoint.Use.Params
+   ---@param send_response fun(response: Response.Endpoint)
+@@ -58,7 +59,8 @@ return {
+     local requires_cards = consumable_card.ability.consumeable.max_highlighted ~= nil
+ 
+     -- Step 3: State Validation for Card-Selecting Consumables
+-    if requires_cards and G.STATE ~= G.STATES.SELECTING_HAND then
++    if requires_cards and G.STATE ~= G.STATES.SELECTING_HAND
++      and not (G.STATE == G.STATES.SMODS_BOOSTER_OPENED and G.hand and #G.hand.cards > 0) then -- LOCAL PATCH
+       send_response({
+         message = "Consumable '"
+           .. consumable_card.ability.name
+@@ -199,6 +201,7 @@ return {
+       func = function()
+         -- Condition 1: State restored
+         local state_restored = G.STATE == G.STATES.SELECTING_HAND or G.STATE == G.STATES.SHOP
++          or G.STATE == G.STATES.SMODS_BOOSTER_OPENED -- LOCAL PATCH
+ 
+         -- Condition 2: Controller unlocked
+         local controller_unlocked = not G.CONTROLLER.locks.use
+diff --git a/src/lua/settings.lua b/src/lua/settings.lua
+index e92043c..6b77c0b 100644
+--- a/src/lua/settings.lua
++++ b/src/lua/settings.lua
+@@ -67,8 +67,14 @@ BB_RENDER = nil
+ --- Headless mode uses 4.99/60 for faster simulation, normal mode uses 1/60
+ ---@return nil
+ local function configure_love_update()
++  -- LOCAL PATCH: headed mode keeps the game's real frame time (fixed 1/60 made the game
++  -- slow down and stutter whenever a frame took longer than 1/60 s).
++  if not BB_SETTINGS.headless then
++    sendDebugMessage("love.update left on real dt", "BB.SETTINGS")
++    return
++  end
+   local love_update = love.update
+-  local dt = BB_SETTINGS.headless and (4.99 / 60.0) or (1.0 / 60.0)
++  local dt = 4.99 / 60.0
+   love.update = function(_)
+     love_update(dt)
+   end
+@@ -79,41 +85,16 @@ end
+ --- Disables audio, sets high game speed, reduces visual effects, and disables tutorials
+ ---@return nil
+ local function configure_settings()
+-  -- disable audio
+-  G.SETTINGS.SOUND.volume = 0
+-  G.SETTINGS.SOUND.music_volume = 0
+-  G.SETTINGS.SOUND.game_sounds_volume = 0
++  -- LOCAL PATCH: never write to G.SETTINGS (it is saved to settings.jkr and is the user's).
++  -- Only runtime-only flags below.
+   G.F_SOUND_THREAD = false
+   G.F_MUTE = true
+-
+-  -- performance
+   G.FPS_CAP = BB_SETTINGS.fps_cap
+-  G.SETTINGS.GAMESPEED = BB_SETTINGS.gamespeed
+   G.ANIMATION_FPS = BB_SETTINGS.animation_fps
+-
+-  -- features
+   G.F_SKIP_TUTORIAL = true
+   G.VIBRATION = 0
+-  G.F_VERBOSE = true
++  G.F_VERBOSE = false -- LOCAL PATCH: debug logging off
+   G.F_RUMBLE = nil
+-
+-  -- graphics
+-  G.SETTINGS.GRAPHICS = G.SETTINGS.GRAPHICS or {}
+-  G.SETTINGS.GRAPHICS.shadows = "Off" -- Always disable shadows
+-  G.SETTINGS.GRAPHICS.bloom = 0 -- Always disable CRT bloom
+-  G.SETTINGS.GRAPHICS.crt = 0 -- Always disable CRT
+-  G.SETTINGS.GRAPHICS.texture_scaling = BB_SETTINGS.pixel_art_smoothing and 2 or 1
+-
+-  -- visuals
+-  G.SETTINGS.skip_splash = "Yes" -- Skip intro animation
+-  G.SETTINGS.reduced_motion = not BB_SETTINGS.no_reduced_motion
+-  G.SETTINGS.screenshake = false
+-  G.SETTINGS.rumble = nil
+-
+-  -- Window
+-  love.window.setVSync(0)
+-  G.SETTINGS.WINDOW = G.SETTINGS.WINDOW or {}
+-  G.SETTINGS.WINDOW.vsync = 0
+ end
+ 
+ --- Configures headless mode by minimizing and hiding the window
+diff --git a/src/lua/endpoints/endless.lua b/src/lua/endpoints/endless.lua
+new file mode 100644
+index 0000000..42ecb1c
+--- /dev/null
++++ b/src/lua/endpoints/endless.lua
+@@ -0,0 +1,17 @@
++-- src/lua/endpoints/endless.lua  (LOCAL ADDITION)
++-- After winning, close the win overlay and unpause so endless mode can continue.
++---@type Endpoint
++return {
++  name = "endless",
++  description = "Close the win overlay / unpause to continue in endless mode",
++  schema = {},
++  requires_state = nil,
++  execute = function(_, send_response)
++    if G.OVERLAY_MENU then
++      pcall(function() G.FUNCS.exit_overlay_menu() end)
++    end
++    G.SETTINGS.paused = false
++    if G.CONTROLLER then G.CONTROLLER.locked = false end
++    send_response({ closed = true, paused = G.SETTINGS.paused, overlay = G.OVERLAY_MENU ~= nil, state = G.STATE })
++  end,
++}
+diff --git a/src/lua/endpoints/reroll_boss.lua b/src/lua/endpoints/reroll_boss.lua
+new file mode 100644
+index 0000000..9b45ef4
+--- /dev/null
++++ b/src/lua/endpoints/reroll_boss.lua
+@@ -0,0 +1,44 @@
++-- src/lua/endpoints/reroll_boss.lua  (LOCAL ADDITION)
++-- Reroll the boss blind (Director's Cut / Retcon) from BLIND_SELECT.
++
++---@type Endpoint
++return {
++  name = "reroll_boss",
++  description = "Reroll the boss blind (needs Director's Cut or Retcon, $10)",
++  schema = {},
++  requires_state = { G.STATES.BLIND_SELECT },
++  execute = function(_, send_response)
++    local used = G.GAME.used_vouchers or {}
++    local retcon = used["v_retcon"]
++    local cut = used["v_directors_cut"]
++    if not (cut or retcon) then
++      send_response({ message = "Need Director's Cut or Retcon", name = BB_ERROR_NAMES.NOT_ALLOWED })
++      return
++    end
++    if G.GAME.round_resets.boss_rerolled and not retcon then
++      send_response({ message = "Boss already rerolled this ante", name = BB_ERROR_NAMES.NOT_ALLOWED })
++      return
++    end
++    if (G.GAME.dollars - (G.GAME.bankrupt_at or 0)) < 10 then
++      send_response({ message = "Not enough money ($10)", name = BB_ERROR_NAMES.NOT_ALLOWED })
++      return
++    end
++    local old = G.GAME.round_resets.blind_choices.Boss
++    G.FUNCS.reroll_boss()
++    local t0 = G.TIMERS.REAL
++    G.E_MANAGER:add_event(Event({
++      trigger = "condition",
++      blocking = false,
++      func = function()
++        local changed = G.GAME.round_resets.blind_choices.Boss ~= old
++        local settled = G.STATE == G.STATES.BLIND_SELECT and G.blind_select_opts ~= nil
++          and not G.CONTROLLER.locked and (G.TIMERS.REAL - t0) > 1.0
++        if changed and settled then
++          send_response(BB_GAMESTATE.get_gamestate())
++          return true
++        end
++        return false
++      end,
++    }))
++  end,
++}
+diff --git a/src/lua/endpoints/status.lua b/src/lua/endpoints/status.lua
+new file mode 100644
+index 0000000..4f26774
+--- /dev/null
++++ b/src/lua/endpoints/status.lua
+@@ -0,0 +1,22 @@
++-- src/lua/endpoints/status.lua  (LOCAL ADDITION)
++-- Read-only: achievement / Steam / profile status.
++---@type Endpoint
++return {
++  name = "status",
++  description = "Read-only achievement, Steam and profile status",
++  schema = {},
++  requires_state = nil,
++  execute = function(_, send_response)
++    local earned = 0
++    for _ in pairs((G.SETTINGS and G.SETTINGS.ACHIEVEMENTS_EARNED) or {}) do earned = earned + 1 end
++    send_response({
++      no_achievements = G.F_NO_ACHIEVEMENTS and true or false,
++      smods_achievements = SMODS and SMODS.config and SMODS.config.achievements or nil,
++      steam = G.STEAM ~= nil,
++      profile = G.SETTINGS and G.SETTINGS.profile,
++      all_unlocked = G.PROFILES and G.SETTINGS and G.PROFILES[G.SETTINGS.profile] and G.PROFILES[G.SETTINGS.profile].all_unlocked or false,
++      achievements_earned_local = earned,
++      seeded = G.GAME and G.GAME.seeded or false,
++    })
++  end,
++}

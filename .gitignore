@@ -1,0 +1,5 @@
+original-save-backup/
+saves/
+__pycache__/
+*.pyc
+fixtures/last-shop.json
